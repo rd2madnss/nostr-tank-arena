@@ -7,7 +7,7 @@ import { Sfx } from './audio'
 import { BlockClock } from './blocks'
 import { BOT_COUNT, MAX_BOTS } from './bots'
 import { Game, REWARDS, LOADOUT_TIERS, DEFAULT_LOADOUT, parseLoadout } from './game'
-import type { Loadout } from './game'
+import type { Loadout, FeedFace } from './game'
 import { Input, PLAYER_TWO, SOLO, type Scheme } from './input'
 import { TouchSticks } from './touch'
 
@@ -1461,6 +1461,29 @@ function nip05Badge(profile: Profile | null): string {
 }
 
 /**
+ * One line of the kill feed.
+ *
+ * A kill carries a face for each side and the same skull the scoreboard
+ * already draws for a death, rather than a sentence — "Ridge killed Nova" is
+ * a name you have to read, and a face is one you recognise without reading
+ * anything. Everything else in the feed (round changes, streak lines, "auto-
+ * publish is on") stays plain text, because it has no second person to put a
+ * face to.
+ */
+function feedRow(f: { text: string; kill?: { killer: FeedFace | null; victim: FeedFace } }, profiles?: Profiles): string {
+  if (!f.kill) return `<div>${escapeHtml(f.text)}</div>`
+  const face = (side: FeedFace | null): string => {
+    if (!side) return `<span class="feed-blank" title="self-destruct">?</span>`
+    const profile = side.pubkey ? (profiles?.get(side.pubkey) ?? null) : null
+    return avatar(profile, side.name, side.hue, 20)
+  }
+  return (
+    `<div class="feed-kill" title="${escapeHtml(f.text)}">${face(f.kill.killer)}` +
+    `<span class="feed-skull">${ICONS.deaths}</span>${face(f.kill.victim)}</div>`
+  )
+}
+
+/**
  * Keep saying we are here, so the lobby can show this room to somebody else.
  *
  * The role is decided *once*, at join, against the lobby list we already had —
@@ -2308,9 +2331,7 @@ function drawHud(game: Game): void {
     : `${others} opp${others === 1 ? '' : 's'}`
   statusChip.classList.toggle('bad', Boolean(trouble) || Boolean(ghosted))
 
-  $('feed').innerHTML = game.feed
-    .map((f) => `<div>${escapeHtml(f.text)}</div>`)
-    .join('')
+  $('feed').innerHTML = game.feed.map((f) => feedRow(f, profiles)).join('')
 
   drawNotice(game, now)
   drawBuffs(game, now)

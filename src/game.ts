@@ -494,9 +494,19 @@ interface StateSample {
   team: number
 }
 
+/** One side of a kill line: enough to draw a face without a network round trip. */
+export interface FeedFace {
+  name: string
+  /** Verified real npub, or null for a bot or an unattested peer — the avatar falls back to a coloured initial. */
+  pubkey: string | null
+  hue: number
+}
+
 export interface FeedEntry {
   text: string
   at: number
+  /** Present for a kill line, so the HUD can draw two faces and a skull instead of the sentence. */
+  kill?: { killer: FeedFace | null; victim: FeedFace }
 }
 
 /** A finished round, kept so the podium has something to show. */
@@ -1246,10 +1256,12 @@ export class Game {
 
     victim.streak = 0
     this.sound('death', { at: { x: p.x, y: p.y } })
+    let killerFace: FeedFace | null = null
     if (p.k === this.identity.sessionPubkey) {
       this.kills++
       this.sound('kill')
       this.onOwnKill()
+      killerFace = this.selfFace
     } else if (typeof p.k === 'string' && p.k.length === 64) {
       // `ensurePeer`, not `peers.get`. A killer we have not had a tick from yet
       // is not an unknown player, it is a player whose first event happened to
@@ -1257,11 +1269,14 @@ export class Game {
       // whose first act after joining is a kill, because their tick and their
       // victim's death report race across relays with no ordering between them.
       // Looking them up and returning silently threw that kill away.
-      this.ensurePeer(p.k).kills++
+      const killer = this.ensurePeer(p.k)
+      killer.kills++
+      killerFace = { name: killer.name, pubkey: killer.pubkey, hue: killer.displayColor }
     }
 
     this.pushFeed(
       killerName ? `${killerName} killed ${victim.name}` : `${victim.name} self-destructed`,
+      { killer: killerFace, victim: { name: victim.name, pubkey: victim.pubkey, hue: victim.displayColor } },
     )
   }
 
@@ -2183,7 +2198,10 @@ export class Game {
       if (owner === this.identity.sessionPubkey) {
         this.botKills++
         this.onOwnKill()
-        this.pushFeed(`you killed ${bot.name}`)
+        this.pushFeed(`you killed ${bot.name}`, {
+          killer: this.selfFace,
+          victim: { name: bot.name, pubkey: null, hue: bot.color },
+        })
       }
     }
     if (this.tank.dead || this.watching) return
@@ -2311,7 +2329,10 @@ export class Game {
       this.botKills++
       this.sound('kill')
       this.onOwnKill()
-      this.pushFeed(`you killed ${bot.name}`)
+      this.pushFeed(`you killed ${bot.name}`, {
+        killer: this.selfFace,
+        victim: { name: bot.name, pubkey: null, hue: bot.color },
+      })
     }
   }
 
@@ -2378,7 +2399,10 @@ export class Game {
         this.botKills++
         this.sound('kill')
         this.onOwnKill()
-        this.pushFeed(`you killed ${bot.name}`)
+        this.pushFeed(`you killed ${bot.name}`, {
+          killer: this.selfFace,
+          victim: { name: bot.name, pubkey: null, hue: bot.color },
+        })
       }
     }
   }
@@ -2467,7 +2491,10 @@ export class Game {
         this.botKills++
         this.sound('kill')
         this.onOwnKill()
-        this.pushFeed(`you killed ${bot.name}`)
+        this.pushFeed(`you killed ${bot.name}`, {
+          killer: this.selfFace,
+          victim: { name: bot.name, pubkey: null, hue: bot.color },
+        })
       }
     }
   }
@@ -2524,7 +2551,10 @@ export class Game {
         this.botKills++
         this.sound('kill')
         this.onOwnKill()
-        this.pushFeed(`you killed ${bot.name}`)
+        this.pushFeed(`you killed ${bot.name}`, {
+          killer: this.selfFace,
+          victim: { name: bot.name, pubkey: null, hue: bot.color },
+        })
       }
       return true
     }
@@ -2629,9 +2659,19 @@ export class Game {
    * a fact about a browser extension, not about a tank. The feed is the only
    * place in this UI for a sentence that does not deserve a banner.
    */
-  pushFeed(text: string): void {
-    this.feed.push({ text, at: performance.now() })
+  pushFeed(text: string, kill?: FeedEntry['kill']): void {
+    this.feed.push({ text, at: performance.now(), kill })
     if (this.feed.length > 6) this.feed.shift()
+  }
+
+  /** This player, as a kill-feed face. */
+  private get selfFace(): FeedFace {
+    return { name: this.name, pubkey: this.identity.pubkey, hue: this.color }
+  }
+
+  /** A peer or bot session, as a kill-feed face. Bots never attest, so their pubkey stays null and they fall back to a coloured initial like any unverified peer. */
+  private faceOf(session: string, name: string): FeedFace {
+    return { name, pubkey: this.peers.get(session)?.pubkey ?? null, hue: this.peers.get(session)?.displayColor ?? 0 }
   }
 
   // ----------------------------------------------------------------- update
@@ -2891,7 +2931,10 @@ export class Game {
     }
     this.sound('death')
     const killerName = killer ? (this.peers.get(killer)?.name ?? 'someone') : null
-    this.pushFeed(killerName ? `${killerName} killed you` : 'you self-destructed')
+    this.pushFeed(
+      killerName ? `${killerName} killed you` : 'you self-destructed',
+      { killer: killer ? this.faceOf(killer, killerName!) : null, victim: this.selfFace },
+    )
   }
 
   /** Spawn as far from live opponents as possible, preferring no line of sight. */

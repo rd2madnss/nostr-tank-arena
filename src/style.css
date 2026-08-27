@@ -305,6 +305,35 @@ summary { cursor: pointer; color: var(--dim); font-size: 13px; }
   padding: 4px 12px;
 }
 
+/* A kill line: two faces and the skull the scoreboard already uses for a
+   death, so "who did this to whom" reads without reading anything. */
+#feed .feed-kill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 12px 3px 5px;
+}
+.feed-skull {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+  color: #e26a6a;
+  flex: none;
+}
+.feed-skull .ico { width: 100%; height: 100%; }
+.feed-blank {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #1b2130;
+  border: 1px dashed rgba(255,255,255,0.25);
+  color: var(--dim);
+  font-size: 11px;
+  flex: none;
+}
+
 /*
  * The HUD floats over a daylight sky now, not over a near-black canvas. Dim
  * text and transparent buttons were legible against #07090f and vanish against
