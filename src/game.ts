@@ -1966,7 +1966,12 @@ export class Game {
     for (const r of rows) {
       if (!r.team) continue
       const t = byTeam.get(r.team) ?? { team: r.team, kills: 0, deaths: 0, players: 0 }
-      t.kills += r.kills
+      // `scoreboard` leaves bot kills off our row on purpose — they must never
+      // reach the published score. This tally is not that record, though: it
+      // is "who is winning this round", and a side that never moved when its
+      // human kept killing the bots filling the other one is what made team
+      // deathmatch read as broken rather than merely quiet.
+      t.kills += r.kills + (r.you ? this.botKills : 0)
       t.deaths += r.deaths
       t.players++
       byTeam.set(r.team, t)
@@ -2525,6 +2530,11 @@ export class Game {
         this.sound('kill')
         this.onOwnKill()
         this.pushFeed(`you killed ${bot.name}`)
+      } else if (fromBot) {
+        // The other bot's kill, not ours — credited so its side's live tally
+        // moves when it wins a fight we are only simulating, not fighting.
+        const shooter = this.bots.find((b) => b.session === shell.owner)
+        if (shooter) shooter.kills++
       }
       return true
     }
@@ -2888,6 +2898,12 @@ export class Game {
         y: this.tank.y,
       }
       this.publishAsSession(KIND_DEATH, payload)
+    } else if (killer) {
+      // Not `botKills` — that counter is ours, for the kills we land. This is
+      // the enemy bot's own tally, which is what makes an enemy team of bots
+      // show a kill for *its* side on the live tally rather than none at all.
+      const shooter = this.bots.find((b) => b.session === killer)
+      if (shooter) shooter.kills++
     }
     this.sound('death')
     const killerName = killer ? (this.peers.get(killer)?.name ?? 'someone') : null
@@ -3226,6 +3242,15 @@ export class Game {
       // tick carries the new round's tally and re-fills this within 100ms.
       peer.claimed = null
       peer.streak = 0
+    }
+    // Bots are not rebuilt at a block boundary, only their peers' claims are —
+    // so a bot's own tally, now that it feeds the team score, has to reset by
+    // hand or the new round's live standings would open with last round's
+    // kills still on the board.
+    this.botKills = 0
+    for (const bot of this.bots) {
+      bot.kills = 0
+      bot.deaths = 0
     }
     this.sound('block')
     this.pushFeed(`block ${height} — new round on ${layoutName}`)
