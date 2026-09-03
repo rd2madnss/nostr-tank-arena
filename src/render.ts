@@ -2279,11 +2279,10 @@ class Confetti {
     )
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
     this.mesh.frustumCulled = false
-    this.mesh.count = PARTICLE_MAX
-    // Everything starts collapsed to nothing, so unused slots draw no pixels.
-    this.dummy.scale.setScalar(0)
-    this.dummy.updateMatrix()
-    for (let i = 0; i < PARTICLE_MAX; i++) this.mesh.setMatrixAt(i, this.dummy.matrix)
+    // Draw nothing until something bursts. `count` tracks the live pool from
+    // here on: a zero-scaled instance still costs its vertices on the GPU, and
+    // this pool at full count is ~35k triangles of nothing on an idle board.
+    this.mesh.count = 0
   }
 
   burst(
@@ -2336,15 +2335,8 @@ class Confetti {
       }
     }
 
-    for (let i = 0; i < PARTICLE_MAX; i++) {
+    for (let i = 0; i < this.pool.length; i++) {
       const p = this.pool[i]
-      if (!p) {
-        this.dummy.scale.setScalar(0)
-        this.dummy.position.set(0, -9999, 0)
-        this.dummy.updateMatrix()
-        this.mesh.setMatrixAt(i, this.dummy.matrix)
-        continue
-      }
       const fade = Math.min(1, p.life / (p.max * 0.5))
       this.dummy.position.set(p.x, p.y, p.z)
       this.dummy.rotation.set(p.x * 0.02 + p.spin, p.z * 0.02, p.spin)
@@ -2353,8 +2345,14 @@ class Confetti {
       this.mesh.setMatrixAt(i, this.dummy.matrix)
       this.mesh.setColorAt(i, p.color)
     }
-    this.mesh.instanceMatrix.needsUpdate = true
-    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true
+    // Only the live slots are drawn — the dead tail is not zero-scaled and
+    // uploaded, it simply is not there. When the pool is empty there is
+    // nothing to upload either.
+    this.mesh.count = this.pool.length
+    if (this.pool.length) {
+      this.mesh.instanceMatrix.needsUpdate = true
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true
+    }
   }
 }
 
@@ -2390,10 +2388,10 @@ class Plumes {
     )
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
     this.mesh.frustumCulled = false
-    this.mesh.count = PLUME_MAX
-    this.dummy.scale.setScalar(0)
-    this.dummy.updateMatrix()
-    for (let i = 0; i < PLUME_MAX; i++) this.mesh.setMatrixAt(i, this.dummy.matrix)
+    // Same live-count discipline as Confetti, and it matters more here: a puff
+    // is a 21-unit rounded cube of ~300 triangles, so this pool zero-scaled at
+    // full count was ~78k triangles of invisible smoke every frame.
+    this.mesh.count = 0
   }
 
   /** One puff at a point. `hot` makes it a flame rather than exhaust. */
@@ -2439,15 +2437,8 @@ class Plumes {
       p.z += p.vz * dt
     }
 
-    for (let i = 0; i < PLUME_MAX; i++) {
+    for (let i = 0; i < this.pool.length; i++) {
       const p = this.pool[i]
-      if (!p) {
-        this.dummy.scale.setScalar(0)
-        this.dummy.position.set(0, -9999, 0)
-        this.dummy.updateMatrix()
-        this.mesh.setMatrixAt(i, this.dummy.matrix)
-        continue
-      }
       const age = 1 - p.life / p.max
       const collapse = Math.min(1, p.life / (p.max * 0.45))
       this.dummy.position.set(p.x, p.y, p.z)
@@ -2461,8 +2452,11 @@ class Plumes {
       this.mesh.setMatrixAt(i, this.dummy.matrix)
       this.mesh.setColorAt(i, p.color)
     }
-    this.mesh.instanceMatrix.needsUpdate = true
-    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true
+    this.mesh.count = this.pool.length
+    if (this.pool.length) {
+      this.mesh.instanceMatrix.needsUpdate = true
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true
+    }
   }
 }
 
