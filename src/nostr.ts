@@ -1236,10 +1236,16 @@ export class Net {
       reason: null,
     }
     if (!targets.length) return Promise.resolve(outcome)
-    if (disposable) {
-      const cost = eventCost(event)
-      for (const url of targets) this.paceSpend(url, now, cost)
-    }
+    // Everything spends the allowance; only the disposable tick is *gated* by
+    // it, above. A session attestation or a claim always goes through — but it
+    // costs the relay's bucket the same tokens a tick would, so it has to push
+    // the next tick out. Charging only the ticks left the paced stream plus
+    // the unpaced kinds sitting a few percent over the cap, forever, and
+    // against a per-clean-minute recovery score that is the worst possible
+    // overshoot: small enough to look paced, regular enough that no minute is
+    // ever clean.
+    const cost = eventCost(event)
+    for (const url of targets) this.paceSpend(url, now, cost)
     const results = this.pool.publish(targets, event)
     this.published += results.length
     // Refusals split by which side of the created_at gate they came from. One
@@ -1529,9 +1535,15 @@ export class Net {
 
   private paceSpend(url: string, now: number, cost: number): void {
     const p = this.pace.get(url)
+    if (!p) return
     // Charge the interval by what the event costs the relay's bucket, not by
-    // counting events — see `eventCost`.
-    if (p) p.nextAt = now + (60_000 * cost) / p.allowance
+    // counting events — see `eventCost`. The charge extends whatever is
+    // already owed rather than restarting from `now`: ungated kinds are not
+    // held for `nextAt`, so a shot and its claim landing in one frame would
+    // otherwise both charge from the same instant and be billed as one event
+    // — enough regular under-billing to sit a few percent over the cap and
+    // dirty every clean minute the recovery score needed.
+    p.nextAt = Math.max(p.nextAt, now) + (60_000 * cost) / p.allowance
   }
 
   /**
@@ -1624,8 +1636,31 @@ export class Net {
     return [...this.muted].filter(([, m]) => now < m.until).map(([url]) => url)
   }
 
+  /**
+   * The pacing half-sentence, or '' when nothing is paced.
+   *
+   * Built separately because pacing rides along on whatever line outranks it:
+   * a session with a muted relay *and* a paced one has two things quietly
+   * shedding traffic, and the one-line ladder used to let the mute win the
+   * line while the pace stayed invisible — the exact gap the pacing sentence
+   * was added to close, reopened one rung up.
+   */
+  private pacedSummary(): string {
+    const paced = [...this.ledger.entries()].filter(([, l]) => l.pacedTo > 0)
+    if (!paced.length) return ''
+    const hosts = paced.map(([u, l]) => {
+      try {
+        return `${new URL(u).host} (${l.pacedTo}/min)`
+      } catch {
+        return u
+      }
+    })
+    return `paced by ${hosts.join(', ')} — position and damage updates will lag`
+  }
+
   /** A one-line summary for the HUD, or '' when every relay is taking events. */
   troubleSummary(): string {
+    const pacedLine = this.pacedSummary()
     const stillMuted = this.mutedRelays
     if (stillMuted.length) {
       const hosts = stillMuted.map((u) => {
@@ -1635,7 +1670,8 @@ export class Net {
           return u
         }
       })
-      return `not publishing to ${hosts.join(', ')} — it refuses our events`
+      const line = `not publishing to ${hosts.join(', ')} — it refuses our events`
+      return pacedLine ? `${line}; ${pacedLine}` : line
     }
     // Named by what the player can see going wrong, not by the kind number.
     // A relay that will not store claims produces a game where pads come back
@@ -1652,7 +1688,8 @@ export class Net {
           }
         }),
       )
-      return `${[...symptoms].join(' and ')} at ${[...hosts].join(', ')} — it will not store them`
+      const line = `${[...symptoms].join(' and ')} at ${[...hosts].join(', ')} — it will not store them`
+      return pacedLine ? `${line}; ${pacedLine}` : line
     }
     // Pacing was the one failure with no sentence at all: state ticks are the
     // only disposable events, so a paced relay silently sheds exactly the
@@ -1661,17 +1698,7 @@ export class Net {
     // Named by that symptom, with the numbers, because "rate-limited" is not
     // a sentence about a tank. (rainmaker's gap, found while diagnosing the
     // phantom-bot report.)
-    const paced = [...this.ledger.entries()].filter(([, l]) => l.pacedTo > 0)
-    if (paced.length) {
-      const hosts = paced.map(([u, l]) => {
-        try {
-          return `${new URL(u).host} (${l.pacedTo}/min)`
-        } catch {
-          return u
-        }
-      })
-      return `paced by ${hosts.join(', ')} — position and damage updates will lag`
-    }
+    if (pacedLine) return pacedLine
     const recent = [...this.trouble.values()].filter((t) => Date.now() - t.at < 20_000)
     if (!recent.length) return ''
     const worst = recent.sort((a, b) => b.count - a.count)[0]

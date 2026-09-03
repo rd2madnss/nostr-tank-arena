@@ -147,6 +147,12 @@ function startBucketRelay(perMin) {
     state.perMin = n
     tokens = n
   }
+  // Spends whatever is banked, so a test can start from "this relay's bucket
+  // is already hot" without having to publish a minute's worth of events first.
+  state.drainBank = () => {
+    tokens = 0
+    last = Date.now()
+  }
   wss.on('connection', (ws) => {
     state.connections++
     ws.on('message', (raw) => {
@@ -262,11 +268,20 @@ const moderated = startRelay('muted')
 const bucket = startBucketRelay(60)
 const silent = startRelay('silent')
 
+// The window is deliberately small. This suite tests netcode, not layout, and
+// under software GL (swiftshader on a headless runner) the render loop's frame
+// rate falls off a cliff with viewport area — at 1280x800 it was measured near
+// one frame per second, which starves the rAF-driven publish loop and bunches
+// several kinds' publishes into one turn. Nothing here is wrong with the game,
+// but the pacing checks read a per-second send rate and a per-minute refusal
+// count off that loop, so a starved clock turned two of them into coin flips.
+// A 520x400 window gives the loop enough frames to pace on schedule; every
+// element this suite clicks lives above that fold.
 const browser = await puppeteer.launch({
   executablePath,
   headless: 'new',
   args: [
-    '--no-sandbox', '--window-size=1280,800',
+    '--no-sandbox', '--window-size=520,400',
     '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
     '--disable-gpu-sandbox', '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -274,6 +289,7 @@ const browser = await puppeteer.launch({
   ],
 })
 const page = await browser.newPage()
+await page.setViewport({ width: 520, height: 400 })
 page.on('pageerror', (e) => console.log('  page error:', e.message))
 
 try {
@@ -416,10 +432,25 @@ try {
 
   // ------------------------------------------------- what actually gets muted
   //
-  // The game ticks at 10Hz, so fifteen consecutive refusals arrive in under two
-  // seconds. Give every relay far longer than it needs to be given up on.
-
-  await wait(12_000)
+  // The game ticks at 10Hz, so fifteen consecutive refusals arrive in under
+  // two seconds and the healthy relay's twenty-first event within three. But
+  // under a starved frame clock the tick runs at a couple a second — sometimes
+  // less — and "far longer than it needs" is not any fixed number of seconds.
+  // Hold for the state the checks below actually assert on: every mute-worthy
+  // fake muted, the always-answering fakes past twenty events each, and the
+  // silent relay past five no-verdicts — which accrue one per 4400ms publish
+  // timeout, the slowest counter here, so a wait that stops at the mutes reads
+  // it before it has counted six.
+  await until(async () => {
+    if (Math.min(good.received, duplicate.received, silent.received, expired.received) <= 23)
+      return false
+    return page.evaluate(
+      (u) =>
+        window.__game.net.mutedRelays.length >= 6 &&
+        (window.__game.net.ledger?.get?.(u)?.noVerdict ?? 0) > 5,
+      silent.url,
+    )
+  }, 120_000)
 
   // The ledger is new in this change. Read it if it is there and skip those
   // checks if it is not, so this suite still reports something meaningful when
@@ -560,6 +591,23 @@ try {
   // Measured in a steady-state window, after the client has had time to see the
   // number and slow to it.
 
+  // One thing stands between a fresh session and that steady state: the bucket
+  // opens with a full minute banked (`TokenBucket(perMin, perMin)`, which is
+  // newlay's real shape), so the first refusal — the client's cue to pace —
+  // only exists once the bank is spent. At a 10Hz tick that is seven seconds;
+  // at the ~2/s a swiftshader frame clock manages it is most of a minute, and
+  // this window used to open inside the bank and read a client that had never
+  // been refused: 100% accepted, pacedTo 0, four reds blaming a pacer that had
+  // not yet been given its cue. So spend the bank directly — the state under
+  // test is "this relay's bucket is hot", not "this relay just met us" — and
+  // hold the window until pacing has actually engaged.
+  bucket.drainBank()
+  const engaged = await until(
+    () => page.evaluate((u) => (window.__game.net.ledger?.get?.(u)?.pacedTo ?? 0) > 0, bucket.url),
+    30_000,
+  )
+  if (!engaged) console.log('  (pacing never engaged within 30s of the bank draining)')
+
   const paceStart = { received: bucket.received, accepted: bucket.accepted }
   const PACE_WINDOW = 14_000
   await wait(PACE_WINDOW)
@@ -640,13 +688,11 @@ try {
 
   // Measured in two segments, and only the second one is asserted on.
   //
-  // `TokenBucket(perMin, perMin)` means the burst allowance is a whole minute's
-  // worth, and pacing at 90% keeps it nearly full — so the first overshoot
-  // spends banked tokens rather than tripping policy, and draws no refusal for
-  // a minute and a half. A window that stops there reports a relay that is
-  // perfectly happy about a client that is about to be throttled into the
-  // floor. The bank is gone by the second segment, which is where the steady
-  // state actually shows.
+  // The bank was spent above, but a client paced under the refill rate banks
+  // the difference back — slowly, and any tokens it accrues absorb an overshoot
+  // instead of letting it trip policy. The first segment is where that credit
+  // accumulates and gets spent; the second is the steady state, which is the
+  // only part that says anything about what the probe costs.
   const readLedger = () =>
     page.evaluate(
       (u) => {
@@ -690,20 +736,25 @@ try {
     window.__game.net.paceProbeMs = 3000
   })
   bucket.setCap(1200)
-  // Let it climb, then measure the last stretch. Averaging across the ramp
-  // reports something between the old rate and the new one and understates
-  // both — the question is where it ended up, not what the mean of the
-  // journey was.
-  // Long enough for the x1.1 steps to be unambiguously past the old cap rather
-  // than a hair over it — a knife-edge threshold is its own kind of flake.
-  await wait(40_000)
-  const probeStart = bucket.received
-  await wait(10_000)
-  const probedRate = (bucket.received - probeStart) / 10
+  // The probe climbs by x1.1 every `paceProbeMs`, but only on a frame that
+  // actually turns — so how long it takes to double is a function of the frame
+  // clock, not of wall time, and a fixed 40s wait measured a ramp that under a
+  // starved clock had not finished climbing. The question this asks is where it
+  // *ends up*, not how many frames fit in forty seconds: poll a rolling send
+  // rate until it has clearly passed twice the paced rate, with a generous
+  // ceiling so a genuinely stuck ratchet still fails rather than hangs.
+  const target = rateInWindow * 2
+  let probedRate = 0
+  await until(async () => {
+    const probeStart = bucket.received
+    await wait(5000)
+    probedRate = (bucket.received - probeStart) / 5
+    return probedRate > target
+  }, 90_000, 0)
   console.log(`  after the cap rose to 1200/min: ${probedRate.toFixed(1)} sent/s\n`)
   check(
     'the probe finds a relay that has forgiven us',
-    probedRate > rateInWindow * 2,
+    probedRate > target,
     `${probedRate.toFixed(1)}/s, up from ${rateInWindow.toFixed(1)}/s`,
   )
 
@@ -732,20 +783,27 @@ try {
     // Old builds used a Set of urls with no expiry at all; nothing to expire.
     if (muted instanceof Map) for (const m of muted.values()) m.until = Date.now() - 1
   })
-  // Fifteen refusals at the tick rate is about 2.3s, so a 2.5s window sat on
-  // the boundary and flaked. Give the re-mute room to actually happen.
-  await wait(6000)
+  // Fifteen refusals at a 10Hz tick is about 2.3s, and an earlier version of
+  // this waited a fixed 2.5s and flaked on the boundary. Widening the sleep
+  // only moved the boundary: under a starved frame clock the tick runs at a
+  // couple a second and fifteen refusals take longer than any fixed wait worth
+  // sitting through. Poll for each state instead — first the retry, then the
+  // re-mute it earns.
+  const retried = await until(() => limited.received > before, 20_000)
   check(
     'a muted relay is retried once its wait is up',
-    limited.received > before,
+    retried,
     `${limited.received - before} more events after the mute expired`,
   )
 
-  const remuted = await page.evaluate(() => window.__game.net.mutedRelays)
+  const remutedOk = await until(
+    () => page.evaluate((u) => window.__game.net.mutedRelays.includes(u), limited.url),
+    45_000,
+  )
   check(
     'and is muted again if it is still refusing',
-    remuted.includes(limited.url),
-    remuted.length + ' muted',
+    remutedOk,
+    remutedOk ? 'muted again' : `not re-muted after 45s (${limited.received - before} events retried)`,
   )
   // Assert on the wait, not the tally. `mutes` increments identically whether
   // the backoff doubled or not — which is how the first version of this file
